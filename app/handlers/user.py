@@ -19,6 +19,7 @@ from app.downloader import (
     DownloadError,
     DownloadResult,
     download_video,
+    extract_audio,
     extract_url,
     is_supported_url,
 )
@@ -37,9 +38,8 @@ def _start_text(name: str) -> str:
         f"👋 <b>Привет, {name}!</b>\n\n"
         "Я скачиваю видео из <b>TikTok</b> и <b>YouTube</b> без водяного знака.\n\n"
         "📥 <b>Как пользоваться:</b> просто пришли мне ссылку — и получи видео.\n\n"
-        "🎬 TikTok — видео и слайдшоу (слайдшоу пришлю фотографиями)\n"
-        "▶️ YouTube — ролики и Shorts\n"
-        "📦 Лимит Telegram — 50 МБ на файл\n\n"
+        "🎬 TikTok — видео, слайдшоу и звук\n"
+        "▶️ YouTube — ролики и Shorts\n\n"
         "Подробности — по кнопке «❓ Помощь»."
     )
 
@@ -49,10 +49,10 @@ HELP_TEXT = (
     "Просто пришли ссылку на видео — я скачаю и отправлю его файлом.\n\n"
     "<b>Поддерживается:</b>\n"
     "• 🎬 TikTok — видео и слайдшоу (слайдшоу прихожу фотографиями)\n"
-    "• ▶️ YouTube — ролики и Shorts (качество до 720p)\n\n"
+    "• ▶️ YouTube — ролики и Shorts\n"
+    "• 🎵 После видео пришлю его звук отдельным аудиофайлом\n\n"
     "<b>Стоит знать:</b>\n"
     "• Видео приходят без водяного знака\n"
-    "• Лимит Telegram для ботов — 50 МБ, слишком большое видео не скачается\n"
     "• Пока идёт скачивание, новое не принять — но его можно отменить кнопкой «❌ Отменить загрузку»\n"
     "• Приватные, удалённые и 18+ видео скачать не получится\n\n"
     "Пришли ссылку и получи видео 👇"
@@ -176,15 +176,14 @@ async def _send_result(message: Message, status: Message, result: DownloadResult
     bot_username = (await message.bot.get_me()).username
     credit_line = f"\n\n📥 Скачано через: @{bot_username}"
     if result.kind == "photos" and result.photos:
-        media = [
-            InputMediaPhoto(media=FSInputFile(photo))
-            for photo in result.photos[:10]
-        ]
-        if media:
-            media[0].caption = (
-                f"🖼 {result.source} — {escape(result.title)}{credit_line}"
-            )
-        await message.answer_media_group(media=media)
+        for index in range(0, len(result.photos), 10):
+            chunk = result.photos[index:index + 10]
+            media = [InputMediaPhoto(media=FSInputFile(photo)) for photo in chunk]
+            if index == 0:
+                media[0].caption = (
+                    f"🖼 {result.source} — {escape(result.title)}{credit_line}"
+                )
+            await message.answer_media_group(media=media)
     elif result.kind == "video" and result.path:
         caption = f"🎬 {result.source} — {escape(result.title)}{credit_line}"
         filename = f"{result.source}.mp4"
@@ -199,6 +198,23 @@ async def _send_result(message: Message, status: Message, result: DownloadResult
                 document=FSInputFile(result.path, filename=filename),
                 caption=caption,
             )
+        audio = None
+        try:
+            audio = await extract_audio(result.path)
+        except Exception:
+            audio = None
+        if audio is not None:
+            try:
+                await message.answer_audio(
+                    audio=FSInputFile(audio, filename="sound.mp3"),
+                    title=result.title[:64],
+                    performer=result.source,
+                    caption="🎵 Звук из видео",
+                )
+            except Exception:
+                log.exception("Failed to send audio for url")
+            finally:
+                audio.unlink(missing_ok=True)
     else:
         raise DownloadError("Не удалось получить контент по ссылке.")
     await safe_delete(status)

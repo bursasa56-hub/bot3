@@ -3,6 +3,7 @@
 import asyncio
 import mimetypes
 import re
+import subprocess
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -266,12 +267,63 @@ def _parse_ssstik(result: str) -> tuple[str | None, list[str], str]:
     return None, photos, title
 
 
+async def _download_tiktok_file(session: aiohttp.ClientSession, url: str, dest_dir: Path) -> Path:
+    path = dest_dir / f"{uuid.uuid4().hex}.mp4"
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=300)) as resp:
+        if resp.status != 200:
+            raise DownloadError("Не удалось скачать видео. Попробуй ещё раз.")
+        content = await resp.read()
+    if not content:
+        raise DownloadError("Получен пустой файл.")
+    if len(content) > TELEGRAM_MAX_BYTES:
+        raise DownloadError(
+            "Видео слишком большое для Telegram (лимит бота — 50 МБ). "
+            "Попробуйте другое видео или более короткое."
+        )
+    path.write_bytes(content)
+    return path
+
+
+async def _tikwm_fetch(url: str, session: aiohttp.ClientSession) -> dict | None:
+    try:
+        async with session.get(
+            "https://www.tikwm.com/api/",
+            params={"url": url, "hd": "1"},
+            timeout=aiohttp.ClientTimeout(total=60),
+        ) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json(content_type=None)
+        if not isinstance(data, dict) or data.get("code") != 0:
+            return None
+        result = data.get("data")
+        return result if isinstance(result, dict) else None
+    except Exception:
+        return None
+
+
 async def _fetch_tiktok(url: str, dest_dir: Path) -> DownloadResult:
-    """Скачивание TikTok через ssstik.io (без водяного знака, обходит блок IP)."""
+    """Скачивание TikTok: tikwm API (видео и фото-слайдшоу), запасной путь — ssstik.io."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": _SSSTIK_UA}
     try:
         async with aiohttp.ClientSession(headers=headers) as session:
+            data = await _tikwm_fetch(url, session)
+            if data:
+                title = (data.get("title") or "TikTok").strip() or "TikTok"
+                images = data.get("images") or []
+                if images:
+                    photos = await _download_photos(images[:30], dest_dir)
+                    if photos:
+                        return DownloadResult(
+                            kind="photos", title=title[:200], source="TikTok", photos=photos
+                        )
+                play = data.get("hdplay") or data.get("play")
+                if play:
+                    path = await _download_tiktok_file(session, play, dest_dir)
+                    return DownloadResult(kind="video", title=title[:200], source="TikTok", path=path)
+
+            # Запасной путь: ssstik.io (без водяного знака, обходит блок IP)
             result_html = ""
             for attempt in range(2):
                 result_html = await _ssstik_resolve(url, session)
@@ -282,22 +334,7 @@ async def _fetch_tiktok(url: str, dest_dir: Path) -> DownloadResult:
             video_url, photo_urls, title = _parse_ssstik(result_html)
 
             if video_url:
-                path = dest_dir / f"{uuid.uuid4().hex}.mp4"
-                async with session.get(
-                    video_url,
-                    timeout=aiohttp.ClientTimeout(total=300),
-                ) as resp:
-                    if resp.status != 200:
-                        raise DownloadError("Не удалось скачать видео. Попробуй ещё раз.")
-                    content = await resp.read()
-                if not content:
-                    raise DownloadError("Получен пустой файл.")
-                if len(content) > TELEGRAM_MAX_BYTES:
-                    raise DownloadError(
-                        "Видео слишком большое для Telegram (лимит бота — 50 МБ). "
-                        "Попробуйте другое видео или более короткое."
-                    )
-                path.write_bytes(content)
+                path = await _download_tiktok_file(session, video_url, dest_dir)
                 return DownloadResult(kind="video", title=title[:200], source="TikTok", path=path)
 
             if photo_urls:
@@ -313,6 +350,27 @@ async def _fetch_tiktok(url: str, dest_dir: Path) -> DownloadResult:
     raise DownloadError(
         "TikTok не отдал контент по этой ссылке. Пост может быть удалён, скрыт или ограничен."
     )
+
+
+def _extract_audio_sync(video: Path, dest_dir: Path) -> Path | None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out = dest_dir / f"{uuid.uuid4().hex}.mp3"
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(video), "-vn", "-acodec", "libmp3lame", "-q:a", "4", str(out)],
+            capture_output=True,
+            timeout=120,
+        )
+        if proc.returncode == 0 and out.exists() and out.stat().st_size > 0:
+            return out
+    except Exception:
+        pass
+    out.unlink(missing_ok=True)
+    return None
+
+
+async def extract_audio(video: Path) -> Path | None:
+    return await asyncio.to_thread(_extract_audio_sync, video, DOWNLOAD_DIR)
 
 
 async def download_video(url: str) -> DownloadResult:
