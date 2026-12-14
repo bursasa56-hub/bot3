@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from html import escape
 
 from aiogram import F, Router
 from aiogram.enums import ChatMemberStatus
@@ -13,6 +14,7 @@ from aiogram.types import CallbackQuery, Message
 
 from app import db, keyboards
 from app.config import is_admin
+from app.handlers.ui import replace_ui, send_temp
 
 router = Router()
 log = logging.getLogger(__name__)
@@ -28,17 +30,29 @@ def admin_only(user_id: int | None) -> bool:
     return bool(user_id and is_admin(user_id))
 
 
-async def show_panel(target: Message) -> None:
+async def panel_text() -> str:
     count = await db.count_users()
     groups = await db.count_groups()
     channels = await db.get_channels()
-    await target.answer(
+    return (
         "⚙️ <b>Админ-панель</b>\n\n"
-        f"Пользователей: <b>{count}</b>\n"
-        f"Групп: <b>{groups}</b>\n"
-        f"Обязательных подписок: <b>{len(channels)}</b>",
-        reply_markup=keyboards.admin_panel_keyboard(),
+        f"👥 Пользователей: <b>{count}</b>\n"
+        f"💬 Групп: <b>{groups}</b>\n"
+        f"🔒 Обязательных подписок: <b>{len(channels)}</b>\n\n"
+        "Выбери раздел:"
     )
+
+
+async def _edit_panel(callback: CallbackQuery) -> None:
+    if callback.message is None:
+        return
+    try:
+        await callback.message.edit_text(
+            await panel_text(),
+            reply_markup=keyboards.admin_panel_keyboard(),
+        )
+    except Exception:
+        pass
 
 
 @router.message(Command("admin"))
@@ -46,8 +60,15 @@ async def show_panel(target: Message) -> None:
 async def open_admin(message: Message, state: FSMContext) -> None:
     if not admin_only(message.from_user.id if message.from_user else None):
         return
+    if message.from_user is None:
+        return
     await state.clear()
-    await show_panel(message)
+    await replace_ui(
+        message.from_user.id,
+        message,
+        await panel_text(),
+        reply_markup=keyboards.admin_panel_keyboard(),
+    )
 
 
 @router.callback_query(F.data == "admin:back")
@@ -57,10 +78,11 @@ async def admin_back(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
         return
     await state.clear()
-    await callback.answer()
-    if callback.message:
-        await callback.message.answer("Действие отменено." if callback.data == "admin:cancel" else "Админ-панель")
-        await show_panel(callback.message)
+    if callback.data == "admin:cancel":
+        await callback.answer("Действие отменено")
+    else:
+        await callback.answer()
+    await _edit_panel(callback)
 
 
 @router.callback_query(F.data == "admin:stats")
@@ -72,9 +94,18 @@ async def admin_stats(callback: CallbackQuery) -> None:
     groups = await db.count_groups()
     channels = await db.get_channels()
     await callback.answer()
-    await callback.message.answer(
-        f"📊 Пользователей: <b>{count}</b>\nГрупп: <b>{groups}</b>\nОбязательных каналов: <b>{len(channels)}</b>"
-    )
+    if callback.message is None:
+        return
+    try:
+        await callback.message.edit_text(
+            "📊 <b>Статистика</b>\n\n"
+            f"👥 Пользователей: <b>{count}</b>\n"
+            f"💬 Групп: <b>{groups}</b>\n"
+            f"🔒 Обязательных каналов: <b>{len(channels)}</b>",
+            reply_markup=keyboards.admin_back_keyboard(),
+        )
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data == "admin:list_sub")
@@ -84,14 +115,20 @@ async def list_subs(callback: CallbackQuery) -> None:
         return
     channels = await db.get_channels()
     await callback.answer()
-    if not channels:
-        await callback.message.answer("Обязательных подписок пока нет.")
+    if callback.message is None:
         return
-    lines = ["📋 <b>Обязательные подписки</b>\n"]
-    for channel in channels:
-        uname = f" @{channel['username']}" if channel.get("username") else ""
-        lines.append(f"• {channel['title']}{uname}\n<code>{channel['chat_id']}</code>")
-    await callback.message.answer("\n".join(lines))
+    if not channels:
+        text = "📋 Обязательных подписок пока нет."
+    else:
+        lines = ["📋 <b>Обязательные подписки</b>\n"]
+        for channel in channels:
+            uname = f" @{channel['username']}" if channel.get("username") else ""
+            lines.append(f"• {escape(channel['title'])}{uname}\n<code>{channel['chat_id']}</code>")
+        text = "\n".join(lines)
+    try:
+        await callback.message.edit_text(text, reply_markup=keyboards.admin_back_keyboard())
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data == "admin:add_sub")
@@ -101,11 +138,17 @@ async def add_sub_start(callback: CallbackQuery, state: FSMContext) -> None:
         return
     await state.set_state(AdminStates.add_channel)
     await callback.answer()
-    await callback.message.answer(
-        "Пришли @username канала, ссылку t.me/... или перешли пост из канала.\n\n"
-        "Бот должен быть <b>админом</b> в этом канале, иначе проверка подписки не сработает.",
-        reply_markup=keyboards.cancel_keyboard(),
-    )
+    if callback.message is None:
+        return
+    try:
+        await callback.message.edit_text(
+            "➕ <b>Добавление подписки</b>\n\n"
+            "Пришли @username канала, ссылку t.me/... или перешли пост из канала.\n\n"
+            "⚠️ Бот должен быть <b>админом</b> в канале, иначе проверка подписки не сработает.",
+            reply_markup=keyboards.cancel_keyboard(),
+        )
+    except Exception:
+        pass
 
 
 @router.message(AdminStates.add_channel)
@@ -168,8 +211,11 @@ async def add_sub_save(message: Message, state: FSMContext) -> None:
         invite_link=invite_link,
     )
     await state.clear()
-    await message.answer(f"Подписка добавлена: <b>{chat.title or chat.username}</b>")
-    await show_panel(message)
+    await message.answer(
+        f"✅ Подписка добавлена: <b>{escape(chat.title or chat.username or '')}</b>\n\n"
+        + await panel_text(),
+        reply_markup=keyboards.admin_panel_keyboard(),
+    )
 
 
 @router.callback_query(F.data == "admin:del_sub")
@@ -179,13 +225,18 @@ async def del_sub_start(callback: CallbackQuery) -> None:
         return
     channels = await db.get_channels()
     await callback.answer()
-    if not channels:
-        await callback.message.answer("Удалять нечего — список пуст.")
+    if callback.message is None:
         return
-    await callback.message.answer(
-        "Выбери канал, который нужно убрать из обязательных:",
-        reply_markup=keyboards.delete_channels_keyboard(channels),
-    )
+    if not channels:
+        text = "🗑 Удалять нечего — список пуст."
+        markup = keyboards.admin_back_keyboard()
+    else:
+        text = "🗑 Выбери канал, который нужно убрать из обязательных:"
+        markup = keyboards.delete_channels_keyboard(channels)
+    try:
+        await callback.message.edit_text(text, reply_markup=markup)
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("admin:rm:"))
@@ -194,13 +245,9 @@ async def del_sub_confirm(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     channel_id = int(callback.data.split(":")[-1])
-    channel = await db.get_channel(channel_id)
     deleted = await db.delete_channel(channel_id)
     await callback.answer("Удалено" if deleted else "Уже нет")
-    title = channel["title"] if channel else "канал"
-    if callback.message:
-        await callback.message.edit_text(f"Подписка «{title}» удалена.")
-        await show_panel(callback.message)
+    await _edit_panel(callback)
 
 
 @router.callback_query(F.data == "admin:broadcast")
@@ -210,11 +257,17 @@ async def broadcast_start(callback: CallbackQuery, state: FSMContext) -> None:
         return
     await state.set_state(AdminStates.wait_broadcast)
     await callback.answer()
-    await callback.message.answer(
-        "Пришли пост для рассылки: текст, фото, видео или любой другой пост. "
-        "Я отправлю его всем пользователям бота.",
-        reply_markup=keyboards.cancel_keyboard(),
-    )
+    if callback.message is None:
+        return
+    try:
+        await callback.message.edit_text(
+            "📣 <b>Рассылка</b>\n\n"
+            "Пришли пост для рассылки: текст, фото, видео или любой другой пост. "
+            "Я отправлю его всем пользователям бота.",
+            reply_markup=keyboards.cancel_keyboard(),
+        )
+    except Exception:
+        pass
 
 
 @router.message(AdminStates.wait_broadcast)
@@ -277,11 +330,15 @@ async def broadcast_send(callback: CallbackQuery, state: FSMContext) -> None:
                 pass
         await asyncio.sleep(0.05)
 
-    await status.edit_text(f"Готово. Доставлено: <b>{ok}</b>, ошибок: <b>{fail}</b>.")
-    await show_panel(callback.message)
+    await status.edit_text(f"✅ Готово. Доставлено: <b>{ok}</b>, ошибок: <b>{fail}</b>.")
+    await _edit_panel(callback)
 
 
 @router.message(StateFilter(AdminStates.add_channel, AdminStates.wait_broadcast, AdminStates.confirm_broadcast))
 async def ignore_other_while_admin(message: Message) -> None:
     if admin_only(message.from_user.id if message.from_user else None):
-        await message.answer("Сначала закончи действие в админке или нажми «Отмена».")
+        await send_temp(
+            message,
+            "✋ Сначала закончи действие в админке или нажми «❌ Отмена».",
+            seconds=15,
+        )

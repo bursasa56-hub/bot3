@@ -22,6 +22,7 @@ from app.downloader import (
     extract_url,
     is_supported_url,
 )
+from app.handlers.ui import drop_ui, replace_ui, safe_delete, send_temp
 from app.subscriptions import missing_channels
 
 router = Router()
@@ -31,11 +32,38 @@ busy_lock = asyncio.Lock()
 active_tasks: dict[int, asyncio.Task] = {}
 
 
+def _start_text(name: str) -> str:
+    return (
+        f"👋 <b>Привет, {name}!</b>\n\n"
+        "Я скачиваю видео из <b>TikTok</b> и <b>YouTube</b> без водяного знака.\n\n"
+        "📥 <b>Как пользоваться:</b> просто пришли мне ссылку — и получи видео.\n\n"
+        "🎬 TikTok — видео и слайдшоу (слайдшоу пришлю фотографиями)\n"
+        "▶️ YouTube — ролики и Shorts\n"
+        "📦 Лимит Telegram — 50 МБ на файл\n\n"
+        "Подробности — по кнопке «❓ Помощь»."
+    )
+
+
 HELP_TEXT = (
-    "Отправь ссылку на видео из <b>TikTok</b> или <b>YouTube</b> — "
-    "я скачаю его без водяного знака и пришлю сюда.\n\n"
-    "Поддерживаются обычные ролики, Shorts и TikTok."
+    "ℹ️ <b>Помощь</b>\n\n"
+    "Просто пришли ссылку на видео — я скачаю и отправлю его файлом.\n\n"
+    "<b>Поддерживается:</b>\n"
+    "• 🎬 TikTok — видео и слайдшоу (слайдшоу прихожу фотографиями)\n"
+    "• ▶️ YouTube — ролики и Shorts (качество до 720p)\n\n"
+    "<b>Стоит знать:</b>\n"
+    "• Видео приходят без водяного знака\n"
+    "• Лимит Telegram для ботов — 50 МБ, слишком большое видео не скачается\n"
+    "• Пока идёт скачивание, новое не принять — но его можно отменить кнопкой «❌ Отменить загрузку»\n"
+    "• Приватные, удалённые и 18+ видео скачать не получится\n\n"
+    "Пришли ссылку и получи видео 👇"
 )
+
+BUSY_TEXT = (
+    "⏳ Подожди, предыдущее видео ещё качается.\n"
+    "Его можно отменить кнопкой «❌ Отменить загрузку»."
+)
+
+DOWNLOAD_STATUS_TEXT = "⏳ Скачиваю видео, это займёт до минуты…"
 
 
 async def require_subscriptions(message: Message) -> bool:
@@ -45,8 +73,10 @@ async def require_subscriptions(message: Message) -> bool:
     missing = await missing_channels(message.bot, user.id)
     if not missing:
         return True
-    await message.answer(
-        "Чтобы пользоваться ботом, подпишись на каналы ниже и нажми «Я подписался».",
+    await replace_ui(
+        user.id,
+        message,
+        "🔒 Чтобы пользоваться ботом, подпишись на каналы ниже и нажми «✅ Я подписался».",
         reply_markup=keyboards.subscribe_keyboard(missing),
     )
     return False
@@ -70,16 +100,18 @@ async def cmd_start(message: Message) -> None:
         return
     await _save_chat(message)
     bot_info = await message.bot.get_me()
-    await message.answer(
-        "Привет! Пришли ссылку на видео из TikTok или YouTube — скачаю без водяного знака.\n\n"
-        "Меня можно добавить в группу кнопкой ниже.",
+    await replace_ui(
+        user.id,
+        message,
+        _start_text(escape(user.full_name or "друг")),
         reply_markup=keyboards.main_menu(user.id),
     )
-    await message.answer(
-        "Добавить бота в группу:",
+    await send_temp(
+        message,
+        "➕ Хочешь добавить бота в группу? Жми кнопку:",
+        seconds=600,
         reply_markup=keyboards.add_to_group_keyboard(bot_info.username),
     )
-    await require_subscriptions(message)
 
 
 @router.message(Command("id"))
@@ -87,7 +119,7 @@ async def cmd_id(message: Message) -> None:
     user = message.from_user
     if user is None:
         return
-    await message.answer(f"Твой Telegram ID: <code>{user.id}</code>")
+    await message.answer(f"🆔 Твой Telegram ID: <code>{user.id}</code>")
 
 
 @router.message(Command("help"))
@@ -95,7 +127,9 @@ async def cmd_id(message: Message) -> None:
 async def help_button(message: Message) -> None:
     if not await require_subscriptions(message):
         return
-    await message.answer(HELP_TEXT)
+    if message.from_user is None:
+        return
+    await replace_ui(message.from_user.id, message, HELP_TEXT)
 
 
 @router.callback_query(F.data == "check_subs")
@@ -107,13 +141,15 @@ async def check_subs(callback: CallbackQuery) -> None:
     if missing:
         await callback.answer("Подписки ещё нет на все каналы.", show_alert=True)
         await callback.message.edit_text(
-            "Чтобы пользоваться ботом, подпишись на каналы ниже и нажми «Я подписался».",
+            "🔒 Чтобы пользоваться ботом, подпишись на каналы ниже и нажми «✅ Я подписался».",
             reply_markup=keyboards.subscribe_keyboard(missing),
         )
         return
     await callback.answer("Готово!")
+    drop_ui(user.id)
     await callback.message.edit_text(
-        "Подписки проверены. Теперь отправь ссылку на видео."
+        "✅ <b>Подписки подтверждены!</b>\n\n"
+        "Теперь просто пришли ссылку на видео 🎬"
     )
 
 
@@ -138,7 +174,7 @@ async def _edit_status(status: Message, text: str) -> None:
 
 async def _send_result(message: Message, status: Message, result: DownloadResult) -> None:
     bot_username = (await message.bot.get_me()).username
-    credit_line = f"\n\nСкачано через: @{bot_username}"
+    credit_line = f"\n\n📥 Скачано через: @{bot_username}"
     if result.kind == "photos" and result.photos:
         media = [
             InputMediaPhoto(media=FSInputFile(photo))
@@ -146,11 +182,11 @@ async def _send_result(message: Message, status: Message, result: DownloadResult
         ]
         if media:
             media[0].caption = (
-                f"{result.source}: {escape(result.title)}{credit_line}"
+                f"🖼 {result.source} — {escape(result.title)}{credit_line}"
             )
         await message.answer_media_group(media=media)
     elif result.kind == "video" and result.path:
-        caption = f"{result.source}: {escape(result.title)}{credit_line}"
+        caption = f"🎬 {result.source} — {escape(result.title)}{credit_line}"
         filename = f"{result.source}.mp4"
         try:
             await message.answer_video(
@@ -165,10 +201,7 @@ async def _send_result(message: Message, status: Message, result: DownloadResult
             )
     else:
         raise DownloadError("Не удалось получить контент по ссылке.")
-    try:
-        await status.delete()
-    except Exception:
-        pass
+    await safe_delete(status)
 
 
 async def _process_download(message: Message, status: Message, url: str) -> None:
@@ -181,10 +214,10 @@ async def _process_download(message: Message, status: Message, url: str) -> None
     except asyncio.CancelledError:
         raise
     except DownloadError as exc:
-        await _edit_status(status, str(exc))
+        await _edit_status(status, f"⚠️ {exc}")
     except Exception:
         log.exception("Failed to process url %s", url)
-        await _edit_status(status, "Не получилось отправить контент. Попробуй другую ссылку.")
+        await _edit_status(status, "⚠️ Не получилось отправить контент. Попробуй другую ссылку.")
 
 
 @router.callback_query(F.data == "dl:cancel")
@@ -195,15 +228,8 @@ async def cancel_download(callback: CallbackQuery) -> None:
         await callback.answer("Активной загрузки нет.")
         return
     task.cancel()
-    await callback.answer("Отменяю загрузку…")
-    if callback.message is not None:
-        try:
-            await callback.message.edit_text(
-                "❌ Загрузка отменена. Пришли новую ссылку, когда будешь готов.",
-                reply_markup=None,
-            )
-        except Exception:
-            pass
+    await callback.answer("✅ Загрузка отменена")
+    await safe_delete(callback.message)
 
 
 @router.message(F.text)
@@ -219,26 +245,31 @@ async def handle_link(message: Message) -> None:
     url = extract_url(message.text)
     if url is None:
         if not _is_group_chat(message):
-            await message.answer("Пришли ссылку на видео из TikTok или YouTube.")
+            await send_temp(
+                message,
+                "📎 Пришли ссылку на видео из TikTok или YouTube.",
+                seconds=15,
+            )
         return
     if not await require_subscriptions(message):
         return
     if not is_supported_url(url):
         if not _is_group_chat(message):
-            await message.answer("Пока умею скачивать только TikTok и YouTube.")
+            await send_temp(
+                message,
+                "⚠️ Пока умею скачивать только TikTok и YouTube.",
+                seconds=15,
+            )
         return
 
     async with busy_lock:
         if user.id in busy_users:
-            await message.answer(
-                "Подожди, предыдущее видео ещё качается. "
-                "Его можно отменить кнопкой «❌ Отменить загрузку» под сообщением о скачивании."
-            )
+            await send_temp(message, BUSY_TEXT, seconds=15)
             return
         busy_users.add(user.id)
 
     status = await message.answer(
-        "Скачиваю, это может занять минуту…",
+        DOWNLOAD_STATUS_TEXT,
         reply_markup=keyboards.cancel_download_keyboard(),
     )
     process_task = asyncio.create_task(_process_download(message, status, url))
